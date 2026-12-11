@@ -20,7 +20,7 @@ export default async function PhotoAttendanceDemoPage() {
   ]);
 
   const datasets = [volunteersDataset, syntheticDataset].filter(
-    (d) => d.profiles.length > 0 && d.scenes.length > 0
+    (d) => d.scenes.length > 0
   );
 
   return (

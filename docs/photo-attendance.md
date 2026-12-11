@@ -55,6 +55,10 @@ npm run dev
 
 Open `http://localhost:3000/login` (seeded demo logins: `faculty1@campusos.edu`, `admin@campusos.edu`, `student1@campusos.edu` / `Campus@2026`).
 
+### Demo scans without bundled assets
+
+The optional `services/face-attendance/demo-data/` directory is git-ignored and may not be present after checkout. In that case, the demo provides an upload-only mode: classroom photos are still face-detected, and up to eight single-face reference portraits can be uploaded together to test matching. Reference portraits and classroom photos are processed in memory and are not written to the demo roster or attendance tables. At the final simulation step, non-rejected matched face crops can be saved temporarily in the current browser tab's session storage; they can be cleared there and are never committed to attendance records.
+
 ---
 
 ## 3. Environment Variables

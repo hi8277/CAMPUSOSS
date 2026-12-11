@@ -18,6 +18,7 @@ const DemoScanRequestSchema = z.object({
   dataset: z.enum(["synthetic", "volunteers"]).default("volunteers"),
   scenePath: z.string().min(1),
 });
+const MAX_DEMO_REFERENCE_PHOTOS = 8;
 
 const globalForDemoGallery = globalThis as unknown as {
   demoGalleriesByKey?: Partial<Record<DemoDatasetKey, GalleryItem[]>>;
@@ -32,8 +33,8 @@ export async function POST(req: NextRequest) {
   let sceneBytes: Buffer;
   let sceneFilename = "scene.jpg";
   let sceneMime = "image/jpeg";
-  let customRefFile: File | null = null;
-  let customRefLabel = "Custom Reference";
+  let customRefFiles: File[] = [];
+  let customRefNames: string[] = [];
 
   if (contentType.includes("multipart/form-data")) {
     let formData: FormData;
@@ -82,14 +83,16 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const maybeRef = formData.get("referenceFile");
-    if (maybeRef instanceof File && maybeRef.size > 0) {
-      customRefFile = maybeRef;
-      const rawName = String(formData.get("referenceName") ?? "").trim();
-      if (rawName) {
-        customRefLabel = rawName.slice(0, 60);
-      }
+    customRefFiles = formData
+      .getAll("referenceFiles")
+      .filter((entry): entry is File => entry instanceof File && entry.size > 0);
+    if (customRefFiles.length > MAX_DEMO_REFERENCE_PHOTOS) {
+      return NextResponse.json(
+        { error: `At most ${MAX_DEMO_REFERENCE_PHOTOS} reference portraits may be uploaded.` },
+        { status: 400 }
+      );
     }
+    customRefNames = formData.getAll("referenceNames").map((entry) => String(entry));
   } else {
     let body: unknown;
     try {
@@ -121,15 +124,6 @@ export async function POST(req: NextRequest) {
   }
 
   const dataset = await loadDemoDataset(datasetKey);
-  if (dataset.profiles.length === 0 && !customRefFile) {
-    return NextResponse.json(
-      {
-        error: `Demo dataset '${datasetKey}' is not present under services/face-attendance/demo-data/.`,
-      },
-      { status: 404 }
-    );
-  }
-
   const client = getFaceServiceClient();
 
   try {
@@ -165,24 +159,36 @@ export async function POST(req: NextRequest) {
     }
 
     const activeGallery: GalleryItem[] = [...baseGallery];
-    let customReferenceDataUrl: string | null = null;
+    const customReferences = new Map<
+      string,
+      { studentId: string; displayName: string; referenceUrl: string }
+    >();
 
-    if (customRefFile) {
+    for (const [index, customRefFile] of customRefFiles.entries()) {
       const refBuf = Buffer.from(await customRefFile.arrayBuffer());
       const refCheck = validatePhotoBuffer(refBuf, customRefFile.name || "reference-photo");
       if (!refCheck.valid) {
         return NextResponse.json({ error: refCheck.error }, { status: refCheck.status });
       }
+      const studentId = `CUSTOM_REF_${index + 1}`;
+      const displayName =
+        customRefNames[index]?.trim().slice(0, 60) ||
+        customRefFile.name.replace(/\.[^.]+$/, "").slice(0, 60) ||
+        `Uploaded Portrait ${index + 1}`;
       const embeddedCustom = await client.embedFace(
         refBuf,
         customRefFile.name || "custom-ref.jpg",
         refCheck.mime
       );
       activeGallery.push({
-        studentId: "CUSTOM_SELF",
+        studentId,
         embedding: embeddedCustom.embedding,
       });
-      customReferenceDataUrl = `data:${refCheck.mime};base64,${refBuf.toString("base64")}`;
+      customReferences.set(studentId, {
+        studentId,
+        displayName,
+        referenceUrl: `data:${refCheck.mime};base64,${refBuf.toString("base64")}`,
+      });
     }
 
     const analysis = await client.analyzePhoto(
@@ -200,29 +206,14 @@ export async function POST(req: NextRequest) {
       dataset: datasetKey,
       thresholdStatus: analysis.thresholdStatus,
       registeredProfiles: activeGallery.length,
-      totalRosterCount: dataset.profiles.length + (customRefFile ? 1 : 0),
+      totalRosterCount: dataset.profiles.length + customRefFiles.length,
       facesDetected: analysis.faces.length,
       sceneWidth: analysis.width,
       sceneHeight: analysis.height,
       detections: analysis.faces.map((face, idx) => {
-        if (face.studentId === "CUSTOM_SELF") {
-          return {
-            id: `demo-face-${idx + 1}`,
-            bbox: face.bbox,
-            similarity: face.similarity,
-            detectionConfidence: face.detectionConfidence,
-            status: face.status,
-            flaggedForReview: face.flaggedForReview,
-            reviewReason: face.reviewReason,
-            cropDataUrl: `data:${face.cropMime};base64,${face.cropBase64}`,
-            candidate: {
-              studentId: "CUSTOM_SELF",
-              displayName: customRefLabel,
-              referenceUrl: customReferenceDataUrl ?? "",
-            },
-          };
-        }
-        const matched = face.studentId ? profileById.get(face.studentId) ?? null : null;
+        const studentId = face.studentId;
+        const customReference = studentId ? customReferences.get(studentId) : undefined;
+        const matched = studentId ? profileById.get(studentId) ?? null : null;
         return {
           id: `demo-face-${idx + 1}`,
           bbox: face.bbox,
@@ -232,7 +223,13 @@ export async function POST(req: NextRequest) {
           flaggedForReview: face.flaggedForReview,
           reviewReason: face.reviewReason,
           cropDataUrl: `data:${face.cropMime};base64,${face.cropBase64}`,
-          candidate: matched
+          candidate: customReference
+            ? {
+                studentId: customReference.studentId,
+                displayName: customReference.displayName,
+                referenceUrl: customReference.referenceUrl,
+              }
+            : matched
             ? {
                 studentId: matched.studentId,
                 displayName: matched.displayName,

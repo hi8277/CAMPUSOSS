@@ -8,12 +8,14 @@ import {
   Camera,
   Check,
   RefreshCw,
+  Save,
   ShieldAlert,
   Upload,
   UserCheck,
   Users,
   X,
 } from "lucide-react";
+import { z } from "zod";
 import { BracketLabel } from "@/components/brand/BracketLabel";
 import { CornerFrame } from "@/components/brand/CornerFrame";
 import { DashboardShell } from "@/components/dashboard/DashboardShell";
@@ -66,6 +68,33 @@ interface InitialServiceStatus {
   error?: string;
 }
 
+const MAX_DEMO_REFERENCE_PHOTOS = 8;
+const TEMPORARY_SAVES_STORAGE_KEY = "campusos-photo-attendance-demo-saves";
+const TemporaryDemoSaveSchema = z.object({
+  id: z.string(),
+  savedAt: z.string(),
+  datasetLabel: z.string(),
+  matches: z.array(
+    z.object({
+      detectionId: z.string(),
+      studentId: z.string(),
+      displayName: z.string(),
+      similarity: z.number(),
+      cropDataUrl: z.string(),
+    })
+  ),
+});
+type TemporaryDemoSave = z.infer<typeof TemporaryDemoSaveSchema>;
+
+const UPLOAD_ONLY_DEMO_DATASET: LoadedDemoDataset = {
+  key: "synthetic",
+  label: "Upload-only demo",
+  warning:
+    "Bundled demo assets are not installed. Upload a scene and optional single-face reference portraits to test matching. Results are uncalibrated and never write to real tables.",
+  profiles: [],
+  scenes: [],
+};
+
 export function PhotoAttendanceDemoClient({
   actor,
   datasets,
@@ -76,20 +105,23 @@ export function PhotoAttendanceDemoClient({
   initialServiceStatus: InitialServiceStatus;
 }) {
   const [serviceStatus, setServiceStatus] = useState<InitialServiceStatus>(initialServiceStatus);
+  const datasetOptions =
+    datasets.length > 0 ? datasets : [UPLOAD_ONLY_DEMO_DATASET];
   const [activeDatasetKey, setActiveDatasetKey] = useState<DemoDatasetKey>(
-    datasets[0]?.key ?? "volunteers"
+    datasetOptions[0]?.key ?? "synthetic"
   );
 
   const activeDataset =
-    datasets.find((d) => d.key === activeDatasetKey) ?? datasets[0];
+    datasetOptions.find((d) => d.key === activeDatasetKey) ??
+    datasetOptions[0] ??
+    UPLOAD_ONLY_DEMO_DATASET;
 
   const [selectedScenePath, setSelectedScenePath] = useState(
     activeDataset?.scenes[0]?.relativePath ?? ""
   );
   const [customPhotoFile, setCustomPhotoFile] = useState<File | null>(null);
   const [customPhotoPreviewUrl, setCustomPhotoPreviewUrl] = useState<string | null>(null);
-  const [customRefFile, setCustomRefFile] = useState<File | null>(null);
-  const [customRefName, setCustomRefName] = useState("My Uploaded Portrait");
+  const [customRefFiles, setCustomRefFiles] = useState<Array<{ file: File; name: string }>>([]);
 
   // Streamlined mode: auto-mark unflagged LIKELY candidates Present so reviewer only checks non-LIKELY
   const [reviewNonLikelyOnly, setReviewNonLikelyOnly] = useState(true);
@@ -97,6 +129,9 @@ export function PhotoAttendanceDemoClient({
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<DemoScanPayload | null>(null);
+  const [temporarySaves, setTemporarySaves] = useState<TemporaryDemoSave[]>([]);
+  const [temporarySaveMessage, setTemporarySaveMessage] = useState<string | null>(null);
+  const [temporarySaveError, setTemporarySaveError] = useState<string | null>(null);
 
   const [decisions, setDecisions] = useState<Record<string, "CONFIRMED" | "REJECTED">>({});
   const [manualVerifiedIds, setManualVerifiedIds] = useState<Record<string, boolean>>({});
@@ -111,16 +146,34 @@ export function PhotoAttendanceDemoClient({
     return () => URL.revokeObjectURL(url);
   }, [customPhotoFile]);
 
+  useEffect(() => {
+    try {
+      const stored = sessionStorage.getItem(TEMPORARY_SAVES_STORAGE_KEY);
+      if (!stored) return;
+      const parsed: unknown = JSON.parse(stored);
+      if (!Array.isArray(parsed)) {
+        throw new Error("Stored temporary matches have an invalid format.");
+      }
+      const validated = parsed.map((item) => TemporaryDemoSaveSchema.parse(item));
+      setTemporarySaves(validated);
+    } catch (error) {
+      setTemporarySaveError(
+        error instanceof Error ? error.message : "Could not load temporary demo matches."
+      );
+    }
+  }, []);
+
   const backHref = actor.role === "ADMIN" ? "/dashboard/admin" : "/dashboard/faculty";
-  const profiles = activeDataset?.profiles ?? [];
-  const scenes = activeDataset?.scenes ?? [];
+  const profiles = activeDataset.profiles;
+  const scenes = activeDataset.scenes;
 
   const handleSelectDataset = (key: DemoDatasetKey) => {
-    const target = datasets.find((d) => d.key === key);
+    const target = datasetOptions.find((d) => d.key === key);
     if (!target) return;
     setActiveDatasetKey(key);
     setSelectedScenePath(target.scenes[0]?.relativePath ?? "");
     setCustomPhotoFile(null);
+    setCustomRefFiles([]);
     setScanResult(null);
     setScanError(null);
     setDecisions({});
@@ -143,14 +196,13 @@ export function PhotoAttendanceDemoClient({
   };
 
   const handleRunDemoScan = async () => {
-    if (!activeDataset) return;
     if (!customPhotoFile && !selectedScenePath) return;
     setScanning(true);
     setScanError(null);
 
     try {
       let res: Response;
-      if (customPhotoFile || customRefFile) {
+      if (customPhotoFile || customRefFiles.length > 0) {
         const formData = new FormData();
         formData.append("dataset", activeDataset.key);
         if (customPhotoFile) {
@@ -158,9 +210,9 @@ export function PhotoAttendanceDemoClient({
         } else {
           formData.append("scenePath", selectedScenePath);
         }
-        if (customRefFile) {
-          formData.append("referenceFile", customRefFile);
-          formData.append("referenceName", customRefName || "My Uploaded Portrait");
+        for (const reference of customRefFiles) {
+          formData.append("referenceFiles", reference.file);
+          formData.append("referenceNames", reference.name);
         }
         res = await fetch("/api/photo-attendance/demo/scan", {
           method: "POST",
@@ -197,6 +249,60 @@ export function PhotoAttendanceDemoClient({
       setScanError("Face recognition service is offline. Simulation controls stay safe.");
     } finally {
       setScanning(false);
+    }
+  };
+
+  const handleSaveTemporaryMatches = () => {
+    const matches =
+      scanResult?.detections
+        .flatMap((detection) => {
+          if (!detection.candidate || decisions[detection.id] === "REJECTED") return [];
+          return [
+            {
+              detectionId: detection.id,
+              studentId: detection.candidate.studentId,
+              displayName: detection.candidate.displayName,
+              similarity: detection.similarity,
+              cropDataUrl: detection.cropDataUrl,
+            },
+          ];
+        }) ?? [];
+
+    if (matches.length === 0) {
+      setTemporarySaveError("There are no non-rejected matches to save.");
+      setTemporarySaveMessage(null);
+      return;
+    }
+
+    const save: TemporaryDemoSave = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      savedAt: new Date().toISOString(),
+      datasetLabel: activeDataset.label,
+      matches,
+    };
+    const nextSaves = [...temporarySaves, save];
+    try {
+      sessionStorage.setItem(TEMPORARY_SAVES_STORAGE_KEY, JSON.stringify(nextSaves));
+      setTemporarySaves(nextSaves);
+      setTemporarySaveMessage(`Saved ${matches.length} matching photo(s) for this browser tab.`);
+      setTemporarySaveError(null);
+    } catch {
+      setTemporarySaveError(
+        "Could not save temporary matches in this browser tab. Free session storage and try again."
+      );
+      setTemporarySaveMessage(null);
+    }
+  };
+
+  const handleClearTemporaryMatches = () => {
+    try {
+      sessionStorage.removeItem(TEMPORARY_SAVES_STORAGE_KEY);
+      setTemporarySaves([]);
+      setTemporarySaveMessage("Temporary matches cleared.");
+      setTemporarySaveError(null);
+    } catch {
+      setTemporarySaveError("Could not clear the temporary matches from this browser tab.");
+      setTemporarySaveMessage(null);
     }
   };
 
@@ -315,7 +421,7 @@ export function PhotoAttendanceDemoClient({
             </h1>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {datasets.map((ds) => (
+            {datasetOptions.map((ds) => (
               <Button
                 key={ds.key}
                 type="button"
@@ -446,7 +552,8 @@ export function PhotoAttendanceDemoClient({
             <CardTitle className="mt-1">SCENE PREVIEW &amp; CUSTOM PHOTO SCAN</CardTitle>
             <CardDescription>
               Pick a preset capture or upload your own photo (decoded strictly in memory, never
-              saved). Optionally include your own single-face reference portrait to test matching.
+              saved). Add up to {MAX_DEMO_REFERENCE_PHOTOS} single-face reference portraits to test
+              matching.
             </CardDescription>
           </CardHeader>
           <CardContent className="grid grid-cols-1 gap-6 pt-5 lg:grid-cols-12">
@@ -507,21 +614,75 @@ export function PhotoAttendanceDemoClient({
                   htmlFor="demo-custom-ref"
                   className="font-mono text-[11px] font-semibold uppercase"
                 >
-                  OPTIONAL: ADD YOUR SINGLE-FACE REFERENCE PORTRAIT (DEMO MEMORY ONLY)
+                  OPTIONAL: ADD UP TO {MAX_DEMO_REFERENCE_PHOTOS} SINGLE-FACE REFERENCE PORTRAITS
+                  (DEMO MEMORY ONLY)
                 </label>
                 <Input
                   id="demo-custom-ref"
                   type="file"
+                  multiple
                   accept="image/jpeg,image/png,image/webp"
-                  onChange={(e) => setCustomRefFile(e.target.files?.[0] ?? null)}
+                  onChange={(e) => {
+                    const files = Array.from(e.target.files ?? []);
+                    if (customRefFiles.length + files.length > MAX_DEMO_REFERENCE_PHOTOS) {
+                      setScanError(`Choose no more than ${MAX_DEMO_REFERENCE_PHOTOS} reference portraits.`);
+                      e.target.value = "";
+                      return;
+                    }
+                    setScanError(null);
+                    setCustomRefFiles((current) => [
+                      ...current,
+                      ...files.map((file) => ({
+                        file,
+                        name: file.name.replace(/\.[^.]+$/, "") || "Uploaded Portrait",
+                      })),
+                    ]);
+                    e.target.value = "";
+                  }}
                 />
-                {customRefFile && (
-                  <Input
-                    type="text"
-                    value={customRefName}
-                    onChange={(e) => setCustomRefName(e.target.value)}
-                    placeholder="Display label for your reference"
-                  />
+                {customRefFiles.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {customRefFiles.map((reference, index) => (
+                      <div
+                        key={`${reference.file.name}-${index}`}
+                        className="flex items-center gap-2"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[#3051A1]">
+                          {reference.file.name}
+                        </span>
+                        <Input
+                          type="text"
+                          value={reference.name}
+                          onChange={(e) =>
+                            setCustomRefFiles((current) =>
+                              current.map((item, itemIndex) =>
+                                itemIndex === index ? { ...item, name: e.target.value } : item
+                              )
+                            )
+                          }
+                          aria-label={`Reference name for ${reference.file.name}`}
+                          placeholder="Display name"
+                          className="max-w-48"
+                        />
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          aria-label={`Remove ${reference.file.name}`}
+                          onClick={() =>
+                            setCustomRefFiles((current) =>
+                              current.filter((_, itemIndex) => itemIndex !== index)
+                            )
+                          }
+                        >
+                          <X className="size-3.5" />
+                        </Button>
+                      </div>
+                    ))}
+                    <p className="font-mono text-[10px] text-[#6B7280]">
+                      Each reference must contain exactly one detectable face.
+                    </p>
+                  </div>
                 )}
               </div>
 
@@ -923,6 +1084,87 @@ export function PhotoAttendanceDemoClient({
                   ))
                 )}
               </div>
+            </div>
+
+            <div className="col-span-full border border-black/15 bg-[#FAFAFA] p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-mono text-xs font-bold uppercase">TEMPORARY MATCH SAVES</p>
+                  <p className="mt-1 font-mono text-[11px] text-[#6B7280]">
+                    Matching face crops stay in this tab's session storage only; they are never sent
+                    to attendance records. Clear them here or when the browser session ends.
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="default"
+                    disabled={
+                      !scanResult ||
+                      !scanResult.detections.some(
+                        (detection) =>
+                          detection.candidate && decisions[detection.id] !== "REJECTED"
+                      )
+                    }
+                    onClick={handleSaveTemporaryMatches}
+                  >
+                    <Save className="size-4" />
+                    TEMPORARILY SAVE MATCHES
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={temporarySaves.length === 0}
+                    onClick={handleClearTemporaryMatches}
+                  >
+                    CLEAR TEMPORARY SAVES
+                  </Button>
+                </div>
+              </div>
+
+              {temporarySaveMessage && (
+                <p className="mt-3 font-mono text-xs text-[#3051A1]" role="status">
+                  {temporarySaveMessage}
+                </p>
+              )}
+              {temporarySaveError && (
+                <p className="mt-3 font-mono text-xs text-[#EE3834]" role="alert">
+                  {temporarySaveError}
+                </p>
+              )}
+
+              {temporarySaves.length > 0 && (
+                <div className="mt-4 flex flex-col gap-3">
+                  {temporarySaves.map((save) => (
+                    <div key={save.id} className="border border-black/10 bg-white p-3">
+                      <p className="font-mono text-[11px] font-semibold uppercase">
+                        {save.datasetLabel} • {new Date(save.savedAt).toLocaleString()} •{" "}
+                        {save.matches.length} MATCHES
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-3">
+                        {save.matches.map((match, index) => (
+                          <div
+                            key={`${save.id}-${match.detectionId}-${index}`}
+                            className="flex items-center gap-2 border border-black/10 p-2"
+                          >
+                            <img
+                              src={match.cropDataUrl}
+                              alt={`Saved match for ${match.displayName}`}
+                              className="size-12 object-cover"
+                            />
+                            <div>
+                              <p className="text-xs font-medium">{match.displayName}</p>
+                              <p className="font-mono text-[10px] text-[#6B7280]">
+                                {match.studentId} • {match.similarity.toFixed(3)}
+                              </p>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </CardContent>
         </Card>

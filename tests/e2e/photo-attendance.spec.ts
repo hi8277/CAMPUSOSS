@@ -132,6 +132,125 @@ test.describe("Photo Attendance E2E, RBAC, Offline Resilience & Lifecycle", () =
     await expect(page.getByText(/Saved attendance for 10 students/i)).toBeVisible();
   });
 
+  test("Demo photo upload reaches face analysis when bundled assets are absent", async ({
+    page,
+  }) => {
+    const healthRes = await page.request
+      .get("http://127.0.0.1:8001/health")
+      .catch(() => null);
+    test.skip(!healthRes || !healthRes.ok(), "Python face service not running on 127.0.0.1:8001");
+
+    await loginAs(page, "faculty1@campusos.edu");
+    await page.goto("/dashboard/faculty/photo-attendance/demo");
+
+    const demoRes = await page.request.get("/api/photo-attendance/demo?dataset=synthetic");
+    const demo = await demoRes.json();
+    const noBundledAssets = demo.students.length === 0 && demo.scenes.length === 0;
+    if (noBundledAssets) {
+      await expect(page.getByRole("button", { name: "Upload-only demo" })).toBeVisible();
+    }
+
+    const scanResponse = page.waitForResponse(
+      (response) =>
+        response.url().includes("/api/photo-attendance/demo/scan") &&
+        response.request().method() === "POST"
+    );
+    await page.locator("#demo-custom-photo").setInputFiles({
+      name: "blank.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+        "base64"
+      ),
+    });
+    await page.getByRole("button", { name: "RUN DEMO FACE SCAN" }).click();
+
+    const response = await scanResponse;
+    expect(response.status()).toBe(200);
+    const result = await response.json();
+    expect(result.facesDetected).toBe(0);
+    if (noBundledAssets) {
+      expect(result.registeredProfiles).toBe(0);
+    }
+  });
+
+  test("Demo accepts multiple reference portraits and temporarily saves reviewed matches", async ({
+    page,
+  }) => {
+    await loginAs(page, "faculty1@campusos.edu");
+    await page.goto("/dashboard/faculty/photo-attendance/demo");
+
+    const blankPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    await page.locator("#demo-custom-ref").setInputFiles([
+      { name: "person-one.png", mimeType: "image/png", buffer: blankPng },
+      { name: "person-two.png", mimeType: "image/png", buffer: blankPng },
+    ]);
+    await page.getByLabel("Reference name for person-one.png").fill("Person One");
+    await page.getByLabel("Reference name for person-two.png").fill("Person Two");
+    await page.locator("#demo-custom-photo").setInputFiles({
+      name: "classroom.png",
+      mimeType: "image/png",
+      buffer: blankPng,
+    });
+
+    let scanRequestBody = "";
+    await page.route("**/api/photo-attendance/demo/scan", async (route) => {
+      scanRequestBody = route.request().postData() ?? "";
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          demoLabel: "UNCALIBRATED DEMO",
+          dataset: "synthetic",
+          thresholdStatus: "UNTUNED",
+          registeredProfiles: 2,
+          totalRosterCount: 2,
+          facesDetected: 1,
+          sceneWidth: 64,
+          sceneHeight: 64,
+          detections: [
+            {
+              id: "demo-face-1",
+              bbox: { x: 0, y: 0, width: 32, height: 32 },
+              similarity: 0.51,
+              detectionConfidence: 0.9,
+              status: "LIKELY",
+              flaggedForReview: false,
+              reviewReason: null,
+              cropDataUrl:
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+              candidate: {
+                studentId: "CUSTOM_REF_1",
+                displayName: "Person One",
+                referenceUrl:
+                  "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAIklEQVR4nO3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAAAA8G4wQAABiwCo9wAAAABJRU5ErkJggg==",
+              },
+            },
+          ],
+        }),
+      });
+    });
+
+    await page.getByRole("button", { name: "RUN DEMO FACE SCAN" }).click();
+    await expect(page.getByText(/LIKELY MATCHES — AUTO-MARKED PRESENT/)).toBeVisible();
+    expect(scanRequestBody).toContain("person-one.png");
+    expect(scanRequestBody).toContain("person-two.png");
+    expect(scanRequestBody).toContain("Person One");
+    expect(scanRequestBody).toContain("Person Two");
+
+    await page.getByRole("button", { name: "TEMPORARILY SAVE MATCHES" }).click();
+    await expect(page.getByRole("status")).toContainText("Saved 1 matching photo");
+    await expect(page.getByAltText("Saved match for Person One")).toBeVisible();
+
+    await page.reload();
+    await expect(page.getByAltText("Saved match for Person One")).toBeVisible();
+    await page.getByRole("button", { name: "CLEAR TEMPORARY SAVES" }).click();
+    await expect(page.getByAltText("Saved match for Person One")).toHaveCount(0);
+  });
+
   test("Processed session cancel purges crops and commit skips existing records by default (plus no secret leaks)", async ({
     page,
   }) => {
